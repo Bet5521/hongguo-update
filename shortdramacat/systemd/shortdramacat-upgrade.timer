@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily ShortDramaCat upgrade check (04:00 Asia/Shanghai)
+
+[Timer]
+# 显式时区：UTC 主机仍按北京时间凌晨 04:00 低峰执行（systemd >= 246）
+OnCalendar=*-*-* 04:00:00 Asia/Shanghai
+RandomizedDelaySec=30m
+Persistent=true
+Unit=shortdramacat-upgrade.service
+
+[Install]
+WantedBy=timers.target

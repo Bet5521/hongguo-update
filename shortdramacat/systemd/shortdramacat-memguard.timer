@@ -1,0 +1,12 @@
+[Unit]
+Description=ShortDramaCat memory guard (every 3 minutes)
+
+[Timer]
+OnBootSec=2m
+OnUnitInactiveSec=3m
+AccuracySec=30s
+Persistent=false
+Unit=shortdramacat-memguard.service
+
+[Install]
+WantedBy=timers.target

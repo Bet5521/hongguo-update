@@ -1,0 +1,10 @@
+[Unit]
+Description=ShortDramaCat memory guard check
+After=shortdramacat.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/shortdramacat/shortdramacat-memguard.sh
+TimeoutStartSec=90
+StandardOutput=journal
+StandardError=journal

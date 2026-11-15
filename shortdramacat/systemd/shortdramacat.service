@@ -1,0 +1,19 @@
+[Unit]
+Description=ShortDramaCat headless hive service (AArch64 via qemu-user-static on armv7l)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/shortdramacat
+# 固定入口软链接，升级只需换链接指向，不改 unit。
+# x86_64 / aarch64 原生架构：去掉 /usr/bin/qemu-aarch64-static 前缀即可。
+ExecStart=/usr/bin/qemu-aarch64-static /opt/shortdramacat/shortdramacat --foreground --port 9587 --bind 0.0.0.0
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

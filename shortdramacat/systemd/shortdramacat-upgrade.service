@@ -1,0 +1,11 @@
+[Unit]
+Description=Check and install the latest ShortDramaCat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/shortdramacat/upgrade-shortDramaCat.sh
+TimeoutStartSec=900
+StandardOutput=journal
+StandardError=journal
