@@ -1,0 +1,14 @@
+[Unit]
+Description=hongguo-web auto update (check GitHub and upgrade when a new release exists)
+Documentation=https://github.com/kid941005/hongguo-web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hongguo-auto-update.sh
+TimeoutStartSec=2400
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hongguo-web-update

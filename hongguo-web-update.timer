@@ -1,0 +1,18 @@
+[Unit]
+Description=Run hongguo-web auto update every 12 hours
+
+[Timer]
+# Fixed 12-hour cadence: 00:00 and 12:00 in the host timezone (UTC on this box,
+# i.e. 08:00 / 20:00 Asia/Shanghai). Persistent=true catches up after downtime.
+OnCalendar=*-*-* 00,12:00
+Persistent=true
+RandomizedDelaySec=15min
+Unit=hongguo-web-update.service
+
+# Alternative (rolling 12h after each run instead of wall-clock):
+#   OnBootSec=15min
+#   OnUnitActiveSec=12h
+#   (remove OnCalendar and Persistent)
+
+[Install]
+WantedBy=timers.target
