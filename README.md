@@ -1,221 +1,234 @@
 # hongguo-update
 
-两套面向「红果短剧」相关项目的**自动更新与运维脚本**，均为 systemd 驱动、带校验与失败回滚，不含任何上游程序代码或二进制。
+面向「红果短剧」相关项目的**安装部署 + 自动更新 + OOM 防护**脚本集。仓库只含运维脚本，不含任何上游程序代码或二进制。
 
-| 模块 | 上游项目 | 部署形态 | 调度 | 目录 |
+三个上游项目均可一键部署在本机（systemd Linux），安装时自动识别系统/CPU 架构选择合适产物，按主机内存套用统一的内存档位，并同步配置**每 2 小时**滚动执行的自动更新。
+
+| 上游项目 | 安装脚本 | 部署形态 | 端口/健康检查 | 更新源 |
 | --- | --- | --- | --- | --- |
-| **hongguo-web** | [kid941005/hongguo-web](https://github.com/kid941005/hongguo-web) | 裸机 Node.js（`/opt/hongguo-web`） | 每 12 小时 | 仓库根目录 |
-| **ShortDramaCat** | [kiroswu/hongguo-shortdramabox](https://gitee.com/kiroswu/hongguo-shortdramabox) | 闭源二进制 + systemd（`/opt/shortdramacat`），含 armv7l + qemu 适配 | 每天 04:00（北京时间） | [`shortdramacat/`](shortdramacat/README.md) |
+| [sunnysky123/hongguo-web](https://github.com/sunnysky123/hongguo-web) | `deploy/install-sunnysky-web.sh` | 官方平台发行包（自带 Node 运行时），版本化目录 + 固定软链 | `8000` / `/health` | GitHub Releases 资产 |
+| [kid941005/hongguo-web](https://github.com/kid941005/hongguo-web) | `deploy/install-kid-web.sh` | 源码 + Node 22 裸机部署（`/opt/hongguo-web`） | `8787` / `/health` | GitHub Release 源码包 |
+| [kiroswu/hongguo-shortdramabox](https://github.com/kiroswu/hongguo-shortdramabox) | `deploy/install-shortdramabox.sh` | ShortDramaCat 闭源 headless 二进制 + systemd | `9587` / `/api/ping` | Gitee Releases 附件 |
 
-两套模块**相互独立**，各自有安装脚本、单元与文档，可单独使用。
+旧的两套脚本（仓库根目录的 `install.sh`、`shortdramacat/install-shortDramaCat.sh`）仍然可用，调度已统一改为每 2 小时，见文末「兼容旧入口」。
 
 ---
 
-## 一、hongguo-web 自动更新（裸机 systemd）
+## 一、快速开始
 
-[kid941005/hongguo-web](https://github.com/kid941005/hongguo-web) **裸机（systemd）部署**的自动更新工具：每 12 小时检查 GitHub 新版本，检测到更新后自动完成下载、校验、切换与验证，失败自动回滚。
-
-> **为什么需要它**：上游官方 Docker 镜像只发布 `linux/amd64` + `linux/arm64`，在 armv7l / armhf 设备（玩客云、Armbian 小板等）上无法使用 `docker compose pull`，只能裸机跑 Node.js。这套脚本把「版本检测 → 安全升级」做成 systemd 定时器驱动的闭环。
->
-> 已在 `192.168.6.190`（Armbian 25.11 / Debian 12 / armv7l / Node 22.23.5）上完成全链路演练。
-
-### 特性
-
-- **每 12 小时**自动检查一次（`00:00` / `12:00`，宕机错过自动补跑，带随机延迟）
-- 按 GitHub `releases/latest` 的 tag 做**语义版本比较**；跳过预发布、不降级
-- 可切换 `TRACK=main`：改为「main 分支有新 commit 就更新」
-- 切换线上代码**之前**完成 4 重校验：源码包结构 → 全量 `node --check` → staging 安装生产依赖 → 上游项目自带 136 断言离线自测
-- 切换**之后**做 `/health` + 首页双重健康检查，失败**自动从备份回滚**
-- 数据目录 `data/` 永不覆盖；`flock` 防止并发；状态、日志、备份齐全
-- 脚本安装在应用目录**之外**，不会被自己更新的源码覆盖
-
-### 文件
-
-| 文件 | 说明 |
-| --- | --- |
-| `hongguo-auto-update.sh` | 更新主脚本，支持 `--check-only` / `--force` / `--help` |
-| `hongguo-web-update.service` | systemd oneshot 服务（由 timer 触发） |
-| `hongguo-web-update.timer` | 12 小时调度 |
-| `hongguo-web-update.conf` | 配置示例（安装到 `/etc/hongguo-web-update.conf`） |
-| `install.sh` | 一键安装 / 卸载 |
-
-运行时路径：
-
-| 路径 | 内容 |
-| --- | --- |
-| `/usr/local/sbin/hongguo-auto-update.sh` | 主脚本 |
-| `/var/lib/hongguo-web/state.json` | 当前版本、上次检查/更新结果、备份路径 |
-| `/var/log/hongguo-web-update.log` | 文本日志（同时写 journald） |
-| `/var/backups/hongguo-web/*.tar.gz` | 代码备份（含 `node_modules`，不含 `data/`），保留最近 5 份 |
-
-### 前置条件
-
-- 已按裸机方式部署 hongguo-web：`/opt/hongguo-web`（`server/` `web/` `sources/` `data/`），Node.js ≥ 22.5，systemd 服务名 `hongguo-web.service`，健康检查 `http://127.0.0.1:8787/health`
-- root 权限、`systemd`、`flock`、`python3`、`dpkg`、`node`、`npm`、`curl`、`tar`
-- 主机可访问 `api.github.com` 与 `codeload.github.com`
-
-> 若部署路径 / 端口 / 服务名不同，改 `/etc/hongguo-web-update.conf` 里的变量即可，无需改脚本。
-
-### 安装
+在目标 Linux 主机（root 或 sudo）上：
 
 ```bash
-git clone git@github.com:Bet5521/hongguo-update.git
+git clone https://github.com/Bet5521/hongguo-update.git
 cd hongguo-update
-sudo bash install.sh
+
+sudo bash deploy/install.sh sunnysky-web            # 或 kid-web / shortdramabox
+sudo bash deploy/install.sh all                     # 三个都装（默认参数）
+
+sudo bash deploy/install.sh sunnysky-web --dry-run  # 只看探测结果和计划，不改动系统
+sudo bash deploy/install.sh --list                  # 列出模块名
 ```
 
-`install.sh` 会复制文件、设置权限、做 `bash -n` 语法检查、`daemon-reload` 并启用定时器。**已存在的 `/etc/hongguo-web-update.conf` 不会被覆盖**。
-
-安装后确认：
+每个安装脚本也可以直接调用，并支持各自的参数：
 
 ```bash
-systemctl list-timers hongguo-web-update.timer --no-pager
-/usr/local/sbin/hongguo-auto-update.sh --check-only   # 首次运行会初始化状态文件
-cat /var/lib/hongguo-web/state.json
+sudo bash deploy/install-sunnysky-web.sh --port 8000 --bind 0.0.0.0 --allow-qemu
+sudo bash deploy/install-kid-web.sh --port 8787 --track release
+sudo bash deploy/install-shortdramabox.sh --port 9587 --no-guard
 ```
 
-卸载：`sudo bash install.sh --uninstall`（保留配置、状态与备份）。
+安装流程的共同步骤：
 
-### 工作原理
+1. 读取 `/etc/os-release`、`uname -m`、glibc 版本和 `MemTotal`，打印主机画像；
+2. 按架构从上游选取匹配产物（见下表），校验压缩包结构或 ELF 头；
+3. 先在 staging 目录完成校验/依赖安装/上游自检，**再**切换线上目录，健康检查失败自动回滚；
+4. 写入 systemd service + cgroup 内存 drop-in + 更新器 oneshot + 2 小时 timer；
+5. 立即拉起服务并做健康检查，输出访问地址、内存档位和运维命令。
 
+---
+
+## 二、架构与产物选择
+
+| 主机架构 | sunnysky-web | kid-web | shortdramabox |
+| --- | --- | --- | --- |
+| `x86_64` / `amd64` | `Linux-x64.zip` | Node `linux-x64`（源码安装） | `ShortDramaCat-*-x86_64-linux` 原生 |
+| `aarch64` / `arm64` | `Linux-arm.zip` | Node `linux-arm64` | `ShortDramaCat-*-aarch64-linux` 原生 |
+| `armv7l` / `armhf`（32 位用户空间） | 需 `--allow-qemu`：ARM64 包 + `qemu-aarch64-static`（建议用 `--node24` 变体） | Node `linux-armv7l`，源码安装 | `aarch64-linux` 附件 + qemu-user-static + binfmt 注册 |
+| glibc < 2.28（CentOS 7 / Debian 9-10 / Ubuntu 18.04） | 自动改用 `-node24` 变体 | 自带下载的 Node 22，不受系统 glibc 影响 | 静态链接二进制，无依赖 |
+
+不识别的架构会直接报错退出，不会下载错误产物。sunnysky 的 `-node24` 变体与默认包功能完全一致，只是内置 Node 24 以兼容老系统。
+
+---
+
+## 三、内存规范（防止 OOM 打死整机）
+
+安装脚本按 `MemTotal` 选四档，**所有模块共用同一张表**：
+
+| 档位 | MemTotal | `MemoryHigh` | `MemoryMax` | Node heap 上限 | 缓存/图片缓存 | SDC 软/硬回收 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tiny` | < 1 GiB | 448M | 560M | 192M | 32 / 16 MB | 350 / 560 MB |
+| `small` | 1–2 GiB | 768M | 960M | 384M | 64 / 32 MB | 560 / 700 MB |
+| `medium` | 2–4 GiB | 1280M | 1600M | 768M | 128 / 64 MB | 900 / 1100 MB |
+| `normal` | ≥ 4 GiB | 2048M | 2560M | 1536M | 192 / 96 MB | 1400 / 1800 MB |
+
+上限还会再按「给内核和 sshd 预留 256 MiB（小机）/ 512 MiB（大机）」二次收敛，因此极小内存主机也不会把整机吃满。
+
+实际落地的四层保护：
+
+1. **cgroup 硬隔离**：`/etc/systemd/system/<service>.d/10-memory.conf` 写入 `MemoryHigh` / `MemoryMax` / `OOMPolicy=stop`，最坏只杀本服务并自动重启；
+2. **进程级上限**：Node 服务带 `NODE_OPTIONS=--max-old-space-size=<档位>`，sunnysky 另设 `HG_MEM_CACHE_MAX_MB` / `HG_IMG_CACHE_MAX_MB` / 缓存文件数 / 下载并发；
+3. **主动回收**：ShortDramaCat 每 3 分钟检查 RSS，空闲超软阈值或达硬阈值时重启回收，带健康检查和活跃连接判断；
+4. **内核回收**：`/etc/sysctl.d/99-hongguo-deploy-oom.conf` 调整 `swappiness` / `page-cluster` / `watermark_scale_factor`，让 zram/swap 更早介入。
+
+查看实际值：
+
+```bash
+systemctl show hongguo-web-sunnysky -p MemoryHigh -p MemoryMax
+cat /etc/systemd/system/hongguo-web-sunnysky.service.d/10-memory.conf
+journalctl -u shortdramacat-memguard -n 30
 ```
-timer (每 12h) → oneshot service → hongguo-auto-update.sh
-  1. 读取 state.json；首次运行从 server/package.json 初始化版本
-  2. GET /repos/kid941005/hongguo-web/releases/latest
-  3. dpkg --compare-versions 比较 tag 与已安装版本（TRACK=main 时比较 commit SHA）
-  4. 下载 tag 源码包（codeload，失败回退 github.com archive）
-  5. 结构校验 → node --check → npm install --omit=dev（staging）→ 离线自测
-     ↑ 以上任一步失败：只记录状态并退出，线上服务完全不受影响
-  6. 备份当前 server/web/sources（含依赖，不含 data/）
-  7. systemctl stop → 替换目录 → systemctl start
-  8. /health + 首页校验通过 → 写 state=updated
-     校验失败 → 自动从备份回滚并再次健康检查 → 写 state=rolled-back
-  9. 清理多余备份
-```
 
-### 配置
+---
 
-`/etc/hongguo-web-update.conf` 是普通 shell 变量文件，主脚本在启动时加载，**改完下次检查即生效，无需重启 timer**。
+## 四、自动更新（每 2 小时）
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `TRACK` | `release` | `release` = 按 release tag；`main` = 按 main 分支 commit |
-| `APP_DIR` | `/opt/hongguo-web` | 应用根目录 |
-| `SERVICE` | `hongguo-web.service` | 要重启的 systemd 服务 |
-| `HEALTH_URL` | `http://127.0.0.1:8787/health` | 健康检查地址 |
-| `HOME_URL` | `http://127.0.0.1:8787/` | 首页可达性检查 |
-| `STATE_DIR` / `BACKUP_DIR` / `LOG_FILE` / `LOCK_FILE` | 见脚本 | 状态、备份、日志、锁位置 |
-| `KEEP_BACKUPS` | `5` | 保留备份数量 |
-| `SKIP_SELFTEST` | `0` | `1` = 跳过 136 断言离线自测（不推荐） |
-| `CURL_MAX_TIME` | `600` | 单次源码包下载超时（秒） |
-| `HEALTH_RETRIES` / `HEALTH_INTERVAL` | `20` / `2` | 重启后健康检查重试次数与间隔（秒） |
-| `REPO` | `kid941005/hongguo-web` | 上游仓库 |
-
-### 调度
-
-默认 `OnCalendar=*-*-* 00,12:00`（主机时区；UTC 主机对应北京时间 08:00 / 20:00），`Persistent=true`，`RandomizedDelaySec=15min`。
-
-改成「每次执行完成后 12 小时」的滚动间隔：编辑 timer，去掉 `OnCalendar` / `Persistent`，改为
+三个模块各有一套 `oneshot service + rolling timer`，统一为：
 
 ```ini
-OnBootSec=15min
-OnUnitActiveSec=12h
+OnBootSec=10min
+OnUnitActiveSec=2h
+AccuracySec=1min
+RandomizedDelaySec=5min
 ```
 
-然后 `sudo systemctl daemon-reload && sudo systemctl restart hongguo-web-update.timer`。
+即开机 10 分钟后首检，之后每轮结束 2 小时再检，带 5 分钟随机抖动。timer 只负责触发，**真正的更新器自带 `flock` 并发锁和网络失败跳过逻辑**：无新版本不重启服务，API 不可达只记状态等下一轮。
 
-### 常用命令
+| 模块 | timer | 更新器 | 状态/日志 |
+| --- | --- | --- | --- |
+| sunnysky-web | `hongguo-web-sunnysky-update.timer` | `/usr/local/sbin/hongguo-sunnysky-update.sh` | `/var/lib/hongguo-web-sunnysky/state.json`、`/var/log/hongguo-web-sunnysky-update.log` |
+| kid-web | `hongguo-web-update.timer` | `/usr/local/sbin/hongguo-auto-update.sh` | `/var/lib/hongguo-web/state.json`、`/var/log/hongguo-web-update.log` |
+| shortdramabox | `shortdramacat-update.timer` | `/usr/local/sbin/shortdramacat-update.sh` | `/var/log/shortdramacat-update.log` |
+
+通用运维命令：
 
 ```bash
-/usr/local/sbin/hongguo-auto-update.sh --check-only   # 只检查有无新版本，不做任何改动
-/usr/local/sbin/hongguo-auto-update.sh --force        # 强制重装当前最新版（演练/修复）
-systemctl start hongguo-web-update.service            # 立即执行一轮完整检查
-journalctl -u hongguo-web-update.service -f           # 实时日志
-tail -f /var/log/hongguo-web-update.log               # 文本日志
-cat /var/lib/hongguo-web/state.json                   # 状态
+systemctl list-timers '*update*' --no-pager              # 下次触发时间
+systemctl start hongguo-web-sunnysky-update.service     # 立即跑一轮
+systemctl start hongguo-web-update.service
+systemctl start shortdramacat-update.service
+journalctl -u shortdramacat-update --since today
 ```
 
-手动回滚到某次备份：
+更新器均为「先校验、后切换、失败回滚」：
 
-```bash
-sudo systemctl stop hongguo-web
-sudo rm -rf /opt/hongguo-web/{server,web,sources}
-sudo tar xzf /var/backups/hongguo-web/<备份文件>.tar.gz -C /opt/hongguo-web
-sudo systemctl start hongguo-web
-curl -s http://127.0.0.1:8787/health
-```
+- sunnysky：GitHub release 资产 → 校验包内 `web/index.html`、`server/src/main.js`、内置 node → 上游 `--selftest` → 切换固定软链 → `/health` + 首页 → 失败回滚，保留最近 3 个版本；
+- kid-web：源码包结构 → `node --check` → staging `npm install --omit=dev` → 136 断言离线自测 → 备份并切换 → `/health` + 首页 → 失败回滚，`data/` 永不覆盖；
+- shortdramabox：Gitee release 附件 → ELF64/machine 校验 → 切换固定入口软链 → 重启 → `/api/ping` + 首页 → 失败回滚，保留最近 3 个二进制。
 
-### 状态字段
-
-| 字段 | 含义 |
-| --- | --- |
-| `version` / `tag` / `commit` | 当前已装版本、来源 tag、commit |
-| `last_check` / `last_update` | 最近检查 / 更新时间 |
-| `last_result` | `up-to-date` / `updated` / `rolled-back` / `check-failed` / `download-failed` / `selftest-failed` / `syntax-failed` / `deps-failed` / `upstream-older` / `skipped-prerelease` |
-| `backup` | 最近一次备份路径 |
-| `previous_version` / `rollback_at` | 上一版本与回滚时间 |
-
-### 验证记录
-
-在 192.168.6.190 上实际演练过：
-
-| 场景 | 结果 |
-| --- | --- |
-| 版本一致 | `up to date`，无动作；timer → service 链路 `Result=success` |
-| 把状态伪造成 `0.13.0` | 正确输出 `UPDATE_AVAILABLE installed=0.13.0 upstream=v0.14.0` |
-| `--force` 全链路 | 语法检查、136/136 自测、1.2M 备份、切换重启、`/health` 200 |
-| 注入「首页探测 404」 | 自动回滚成功，服务恢复健康 |
-| 演练收尾 | 上游 smoke 6/6（含真实取流 22 MB）、局域网首页 200 |
-
-### 已知限制
-
-- 只适用于**裸机 systemd** 部署；Docker 部署请直接用 `docker compose pull && docker compose up -d`。
-- 只替换 `server/` `web/` `sources/` 与仓库元数据文件，**不改**主服务的 unit 文件、`/etc` 配置和 `data/`（账号、历史、导入的源全部保留）。
-- 更新会重启服务，有几十秒中断；建议把检查时间放在低峰。
-- 依赖 GitHub API（未认证额度 60 次/小时，12 小时一次完全够用）；API 不可达或限流时**跳过本轮**，下一轮重试，不会误更新。
-- 源码包来自 codeload / github.com archive，国内链路可能较慢（实测 4.6 MB 需 2–3 分钟），已设 600s 下载超时与 40 分钟 oneshot 超时。
-- 预发布版本跳过；上游 tag 低于已装版本时不降级。
+用户数据（账号、历史、密钥、缓存、下载剧集）都放在版本目录之外，更新不会覆盖；sunnysky 的 `apikeys.json`、`download/`、`stream-cache/` 在 `/var/lib/hongguo-web-sunnysky/userdata/`。
 
 ---
 
-## 二、ShortDramaCat 自动更新与 OOM 防护
+## 五、各模块说明
 
-面向 Gitee 上发布**闭源二进制**的 Headless 版短剧猫：查 `releases/latest` → 下载 → ELF 架构校验 → 原子切换固定入口软链接 → 重启 → `/api/ping` + 首页健康检查 → 失败自动回滚。每天北京时间 04:00~04:30 执行一次，关机错过可补跑。
-
-**适用场景**：x86_64 / aarch64 原生主机，或 armv7l / armhf 32 位小主机（自动装 `qemu-user-static` + 注册 binfmt 规则来跑 AArch64 二进制）。
+### 5.1 sunnysky123/hongguo-web
 
 ```bash
-cd hongguo-update/shortdramacat
-bash install-shortDramaCat.sh -H <目标机IP> -u root     # 交互输一次 SSH 密码
-SDC_HOST=<目标机IP> bash oom-fix.sh                     # 可选：小内存设备加装 OOM 防护
+sudo bash deploy/install.sh sunnysky-web --port 8000
+curl http://127.0.0.1:8000/health
 ```
 
-安装完成后访问 `http://<设备IP>:9587`。设备端日常运维：
+- 安装目录：`/opt/hongguo-web-sunnysky/versions/<tag>`，`current` 为固定入口软链；
+- 服务：`hongguo-web-sunnysky.service`，运行用户 `hongguo-sk`；
+- 配置：`/etc/hongguo-sunnysky.env`（`PORT` / `BIND_HOST` / `HG_OPEN_BROWSER=0` / `ADMIN_TOKEN` / 缓存上限）。已存在的 `ADMIN_TOKEN` 不会被覆盖；
+- 更新配置：`/etc/hongguo-sunnysky-update.conf`（`ASSET_SUFFIX`、端口、`KEEP`、下载超时）；
+- armv7l 必须显式加 `--allow-qemu`；该架构无原生发行包，默认拒绝安装以免误用 ARM64 二进制。
+
+手动检查/强制重装：
 
 ```bash
-systemctl list-timers shortdramacat-upgrade.timer          # 下次执行时间
-systemctl start shortdramacat-upgrade.service              # 立即检测/升级
-journalctl -u shortdramacat-upgrade --since today          # 每次检测结果
-/opt/shortdramacat/upgrade-shortDramaCat.sh -f             # 强制重装当前版本
+/usr/local/sbin/hongguo-sunnysky-update.sh --check-only
+/usr/local/sbin/hongguo-sunnysky-update.sh --force
 ```
 
-| 与 hongguo-web 模块的差异 | 说明 |
-| --- | --- |
-| 更新源 | Gitee Releases 附件（不是 GitHub 源码包） |
-| 校验 | ELF magic / 位数 / machine，而非 `node --check` + 离线自测 |
-| 切换方式 | 固定入口软链接原子切换 + 保留最近 3 个版本，而非整目录备份 |
-| 额外能力 | 架构自适应（含 qemu 指令翻译）、binfmt 自愈、OOM 三层防护 |
-| 编排位置 | 在**本机**通过 SSH 部署；hongguo-web 的 `install.sh` 是**目标机本地**执行 |
+### 5.2 kid941005/hongguo-web
 
-完整文档、文件清单、参数表、手工部署方法与实测记录见 **[shortdramacat/README.md](shortdramacat/README.md)**；二进制指纹、反编译不可行性、armv7l 跑 AArch64 的通用方法与 OOM 根因见 [shortdramacat/docs/reverse-notes.md](shortdramacat/docs/reverse-notes.md)。
+```bash
+sudo bash deploy/install.sh kid-web --port 8787 --track release
+curl http://127.0.0.1:8787/health
+```
+
+- 安装目录：`/opt/hongguo-web`（`server/` `web/` `sources/` `data/`），运行用户 `hongguo`；
+- 若系统 Node < 22.13，会自动下载官方 Node 22 到 `/opt/hongguo-web-runtime/`，按架构选 `x64` / `arm64` / `armv7l`；
+- 服务：`hongguo-web.service`，环境变量 `/etc/hongguo-web.env`；
+- 更新器沿用根目录已验证的 `hongguo-auto-update.sh`，`TRACK=release` 按 tag 比较，`TRACK=main` 按 commit 比较；
+- `ffmpeg` 由上游转码链路使用，缺失时安装脚本只告警（按需 `apt install ffmpeg`）。
+
+```bash
+/usr/local/sbin/hongguo-auto-update.sh --check-only
+/usr/local/sbin/hongguo-auto-update.sh --force
+```
+
+### 5.3 kiroswu/hongguo-shortdramabox（ShortDramaCat）
+
+```bash
+sudo bash deploy/install.sh shortdramabox --port 9587
+curl http://127.0.0.1:9587/api/ping
+```
+
+- 安装目录：`/opt/shortdramacat/`，`shortdramacat` 为固定入口软链；
+- 服务：`shortdramacat.service`，单元位于 `/etc/systemd/system/`；
+- 更新配置：`/etc/shortdramacat-update.conf`（`ASSET_KEY` / `ELF_MACHINE` / `QEMU_PREFIX` / `PORT`）；同一份更新器脚本适配三种架构，不再像旧脚本那样硬编码 armv7l+qemu；
+- 内存守护：每 3 分钟检查 RSS，阈值由安装时的内存档位写入 `/etc/systemd/system/shortdramacat-memguard.service`；`--no-guard` 可关闭。
+- 上游为**闭源软件**，脚本只做下载、校验、守护和切换，不含二进制或反编译产物。
+
+```bash
+/usr/local/sbin/shortdramacat-update.sh -f          # 强制重装当前版本
+/usr/local/sbin/shortdramacat-update.sh -v v0.9.9   # 指定版本
+/opt/shortdramacat/shortdramacat-memguard.sh -f     # 手动回收内存
+```
+
+历史故障分析（OOM 根因、armv7l 跑 AArch64 的方法、二进制指纹）见 [`shortdramacat/docs/reverse-notes.md`](shortdramacat/docs/reverse-notes.md)。
 
 ---
 
-## 许可
+## 六、兼容旧入口
+
+仓库根目录的 `install.sh` 与 `shortdramacat/` 模块仍保留，适合「应用已经装好、只想装更新器」或「从本机通过 SSH 部署到远端」的场景。
+
+```bash
+sudo bash install.sh                                       # 仅装 kid-web 更新器（2 小时）
+bash shortdramacat/install-shortDramaCat.sh -H <IP> -u root # 从本机 SSH 部署 ShortDramaCat
+SDC_HOST=<IP> bash shortdramacat/oom-fix.sh                # 给已部署设备补 OOM 防护
+```
+
+- 旧入口生成的 timer 也已改为 `OnUnitActiveSec=2h`；参考单元 `shortdramacat/systemd/shortdramacat-upgrade.timer` 同步更新；
+- 旧模块各自文档见 [`shortdramacat/README.md`](shortdramacat/README.md)；
+- 新入口（`deploy/`）是**本机安装**，旧 ShortDramaCat 入口是**本机编排 + 远端安装**，二者不要混用在同一套文件上。
+
+---
+
+## 七、验证脚本
+
+本仓库脚本在提交前做以下检查（Windows Git Bash 亦可）：
+
+```bash
+bash -n deploy/*.sh deploy/lib/*.sh install.sh hongguo-auto-update.sh \
+       shortdramacat/*.sh shortdramacat/systemd/*.conf
+bash deploy/install.sh sunnysky-web --dry-run     # 需要 root 权限才会执行探测
+bash deploy/install.sh kid-web --dry-run --port 9000
+bash deploy/install.sh shortdramabox --dry-run
+```
+
+`--dry-run` 只打印架构探测、内存档位、产物选择和调度计划，不联网下载、不写 systemd。
+
+---
+
+## 八、许可
 
 本仓库只包含运维脚本，不含上游项目代码或二进制。
 
-- hongguo-web 上游采用 **GPL-3.0-only**；
-- ShortDramaCat 上游为**闭源软件**，README 声明「仅供学习与技术交流使用，严禁商业用途」。本仓库未修改其二进制、未绕过授权机制、未分发任何反编译产物；正式使用请向上游索取授权或对应架构构建。
+- sunnysky123/hongguo-web：MIT；kid941005/hongguo-web：GPL-3.0-only；
+- ShortDramaCat：闭源，上游声明「仅供学习与技术交流使用，严禁商业用途」。本仓库未修改其二进制、未绕过授权、未分发反编译产物；正式使用请向上游索取授权或对应架构构建。
 
 使用与分发请遵循各自上游的许可条款。

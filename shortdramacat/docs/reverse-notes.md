@@ -84,7 +84,7 @@
 
 边界：仅用户态翻译；内核模块、依赖 64 位内核特性的程序不可用；ioctl/ABI、`/proc` 自指、ptrace 类场景可能有坑。
 
-## 6. 更新链路与每日自动更新
+## 6. 更新链路与自动更新（每 2 小时）
 
 固定入口是关键：systemd unit 指向 `/opt/shortdramacat/shortdramacat`（软链接），升级只换链接指向，**不改 unit**，也不会被安装脚本重装冲掉。
 
@@ -93,8 +93,9 @@
 调度用 systemd timer（日志统一进 journal，关机错过可补跑）：
 
 ```ini
-OnCalendar=*-*-* 04:00:00 Asia/Shanghai   # 显式时区，UTC 主机也是北京凌晨低峰
-RandomizedDelaySec=30m                    # 04:00~04:30 随机
+OnBootSec=10min                           # 开机 10 分钟后首检
+OnUnitActiveSec=2h                        # 之后每轮结束 2 小时再检
+RandomizedDelaySec=5min                   # 随机抖动，避免多机同时打 API
 Persistent=true                           # 错过补跑
 ```
 

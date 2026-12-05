@@ -8,7 +8,7 @@
 #
 # 密码: 运行时交互输入一次，经内存环境变量交给 SSH_ASKPASS，不写入任何文件、不打印。
 # 架构: x86_64 / aarch64 原生执行；armv7l 自动安装 qemu-user-static + 注册 binfmt 规则。
-# 内容: 二进制 + 固定入口软链接 + systemd 服务 + 通用升级脚本 + 每日 04:00 自动升级 timer。
+# 内容: 二进制 + 固定入口软链接 + systemd 服务 + 通用升级脚本 + 每 2 小时自动升级 timer。
 # 前提: 目标机为 systemd 的 Linux，root 可 SSH 登录；本机有 ssh/scp/curl/python3。
 set -Eeuo pipefail
 
@@ -156,7 +156,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   安装内容   : /opt/shortdramacat/ 二进制 + 固定入口软链接
                /etc/systemd/system/shortdramacat.service (enabled)
                /opt/shortdramacat/upgrade-shortDramaCat.sh (通用升级脚本)
-               每日 04:00 自动升级 timer: $( [ "$WITH_TIMER" -eq 1 ] && echo 启用 || echo 禁用 )
+               每 2 小时自动升级 timer: $( [ "$WITH_TIMER" -eq 1 ] && echo 启用 || echo 禁用 )
   强制重装   : $( [ "$FORCE" -eq 1 ] && echo 是 || echo 否 )
 EOF
   exit 0
@@ -269,13 +269,15 @@ EOF
 
 cat > "$PAYLOAD/shortdramacat-upgrade.timer" <<'EOF'
 [Unit]
-Description=Daily ShortDramaCat upgrade check (04:00 Asia/Shanghai)
+Description=ShortDramaCat upgrade check (every 2 hours)
 
 [Timer]
-# 显式时区：目标机为 UTC 时仍能按北京时间凌晨 04:00 低峰执行（systemd >= 246）
-OnCalendar=*-*-* 04:00:00 Asia/Shanghai
-RandomizedDelaySec=30m
-Persistent=true
+# 滚动 2 小时：开机 10 分钟后首检，之后每轮结束后 2 小时再检。
+# 无新版本时升级脚本只查询一次 API 即退出，不会重启服务。
+OnBootSec=10min
+OnUnitActiveSec=2h
+AccuracySec=1min
+RandomizedDelaySec=5min
 Unit=shortdramacat-upgrade.service
 
 [Install]
@@ -565,7 +567,7 @@ fi
 
 log "服务: $(systemctl is-active shortdramacat.service) / 开机自启: $(systemctl is-enabled shortdramacat.service)"
 if [ "$SDC_WITH_TIMER" -eq 1 ]; then
-  log "每日升级 timer: $(systemctl is-active shortdramacat-upgrade.timer)"
+  log "每 2 小时升级 timer: $(systemctl is-active shortdramacat-upgrade.timer)"
 fi
 log "架构: $SDC_ARCH_DESC  版本: $SDC_TAG"
 log "访问: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT"
@@ -589,6 +591,6 @@ cat <<EOF
   远端目录 : /opt/shortdramacat/
   服务     : systemctl status|restart|stop shortdramacat
   手动升级 : ssh $SSH_USER@$HOST '/opt/shortdramacat/upgrade-shortDramaCat.sh'
-  每日升级 : $( [ "$WITH_TIMER" -eq 1 ] && echo '已启用（04:00~04:30）' || echo '未启用' )
+  每日升级 : $( [ "$WITH_TIMER" -eq 1 ] && echo '已启用（每 2 小时）' || echo '未启用' )
   日志     : journalctl -u shortdramacat -n 50
 EOF

@@ -1,6 +1,8 @@
 # ShortDramaCat 自动更新与运维模块
 
-针对 [kiroswu/hongguo-shortdramabox](https://gitee.com/kiroswu/hongguo-shortdramabox) 的 **Headless 版「短剧猫 ShortDramaCat」**：一键安装、每日自动检查更新、失败自动回滚，以及 armv7l 设备上播放导致 OOM 的防护。
+针对 [kiroswu/hongguo-shortdramabox](https://gitee.com/kiroswu/hongguo-shortdramabox) 的 **Headless 版「短剧猫 ShortDramaCat」**：一键安装、每 2 小时自动检查更新、失败自动回滚，以及 armv7l 设备上播放导致 OOM 的防护。
+
+> **本机直接安装**请优先用 [`../deploy/install-shortdramabox.sh`](../deploy/install-shortdramabox.sh)：`sudo bash ../deploy/install.sh shortdramabox`，它按主机架构选附件、按内存档位配置 cgroup 与回收阈值、生成 2 小时 timer，并使用不硬编码架构的 `../deploy/shortdramacat-update.sh`。本目录的脚本是**从本机通过 SSH 部署到远端**的旧编排入口，二者按需选用。
 
 > 上游仓库只有 README 与截图，程序以**闭源二进制**形式发布在 Gitee Releases。本模块只做版本检测、安全切换与进程守护，不含任何程序二进制或反编译产物。
 
@@ -32,7 +34,7 @@ x86_64 / aarch64 **原生**架构请用 `install-shortDramaCat.sh`，它生成�
 | --- | --- |
 | `/opt/shortdramacat/shortdramacat` | **固定入口软链接** → 版本化二进制 |
 | `/opt/shortdramacat/ShortDramaCat-vX.Y.Z-<arch>-linux` | 版本化二进制，保留最近 3 个 |
-| `/opt/shortdramacat/upgrade-shortDramaCat.sh` | 升级脚本（每日 timer 调用） |
+| `/opt/shortdramacat/upgrade-shortDramaCat.sh` | 升级脚本（2 小时 timer 调用） |
 | `/opt/shortdramacat/shortdramacat-memguard.sh` | 内存守护（OOM 防护启用后） |
 | `/etc/systemd/system/shortdramacat{,-upgrade,-memguard}.{service,timer}` | 服务与定时器 |
 | `/etc/systemd/system/shortdramacat.service.d/10-memory.conf` | cgroup 内存限制 drop-in |
@@ -62,7 +64,7 @@ bash install-shortDramaCat.sh -H <目标机IP> -u root
 | `-u, --user` | `root` | SSH 用户 |
 | `--ssh-port` / `--web-port` | `22` / `9587` | SSH 端口 / Web 端口 |
 | `-v, --version` | `latest` | 指定安装版本 |
-| `--no-timer` | — | 不启用每日自动升级 |
+| `--no-timer` | — | 不启用自动升级 |
 | `-f, --force` | — | 强制重装当前版本 |
 | `--dry-run` | — | 只打印计划，不联网、不要密码 |
 | `--check <arch>` | — | 本地自检资产解析与 ELF 校验（`x86_64` / `aarch64` / `armv7l`） |
@@ -120,10 +122,19 @@ systemctl enable --now shortdramacat-upgrade.timer
 
 ## 调度说明
 
-`OnCalendar=*-*-* 04:00:00 Asia/Shanghai` + `RandomizedDelaySec=30m` + `Persistent=true`：设备即使是 UTC 时区，也会在北京时间凌晨 04:00~04:30 执行（systemd ≥ 246）。改时间：
+调度已统一为**滚动 2 小时**：
+
+```ini
+OnBootSec=10min
+OnUnitActiveSec=2h
+AccuracySec=1min
+RandomizedDelaySec=5min
+```
+
+开机 10 分钟后首检，之后每轮结束 2 小时再检；无新版本时更新脚本只查一次 API 即退出，不重启服务。改间隔（例如 6 小时）：
 
 ```bash
-sed -i 's/^OnCalendar=.*/OnCalendar=*-*-* 03:00:00 Asia\/Shanghai/' /etc/systemd/system/shortdramacat-upgrade.timer
+sed -i 's/^OnUnitActiveSec=.*/OnUnitActiveSec=6h/' /etc/systemd/system/shortdramacat-upgrade.timer
 systemctl daemon-reload && systemctl restart shortdramacat-upgrade.timer
 ```
 

@@ -1,11 +1,13 @@
 [Unit]
-Description=Daily ShortDramaCat upgrade check (04:00 Asia/Shanghai)
+Description=ShortDramaCat upgrade check (every 2 hours)
 
 [Timer]
-# 显式时区：UTC 主机仍按北京时间凌晨 04:00 低峰执行（systemd >= 246）
-OnCalendar=*-*-* 04:00:00 Asia/Shanghai
-RandomizedDelaySec=30m
-Persistent=true
+# 滚动 2 小时：开机 10 分钟后首检，之后每轮结束后 2 小时再检。
+# 无新版本时升级脚本只查询一次 API 即退出，不会重启服务。
+OnBootSec=10min
+OnUnitActiveSec=2h
+AccuracySec=1min
+RandomizedDelaySec=5min
 Unit=shortdramacat-upgrade.service
 
 [Install]

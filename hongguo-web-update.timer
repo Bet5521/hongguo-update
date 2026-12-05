@@ -1,18 +1,14 @@
 [Unit]
-Description=Run hongguo-web auto update every 12 hours
+Description=Run hongguo-web auto update every 2 hours
 
 [Timer]
-# Fixed 12-hour cadence: 00:00 and 12:00 in the host timezone (UTC on this box,
-# i.e. 08:00 / 20:00 Asia/Shanghai). Persistent=true catches up after downtime.
-OnCalendar=*-*-* 00,12:00
-Persistent=true
-RandomizedDelaySec=15min
+# Rolling 2-hour cadence: 10 min after boot, then 2 h after each previous run.
+# The updater skips when there is no newer release, so this is safe on old hosts.
+OnBootSec=10min
+OnUnitActiveSec=2h
+AccuracySec=1min
+RandomizedDelaySec=5min
 Unit=hongguo-web-update.service
-
-# Alternative (rolling 12h after each run instead of wall-clock):
-#   OnBootSec=15min
-#   OnUnitActiveSec=12h
-#   (remove OnCalendar and Persistent)
 
 [Install]
 WantedBy=timers.target

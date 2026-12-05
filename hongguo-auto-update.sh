@@ -1,7 +1,7 @@
 #!/bin/bash
 # hongguo-web auto updater for bare-metal systemd deployments.
 #
-# Checks GitHub every 12 hours (hongguo-web-update.timer). On a newer release it
+# Checks GitHub every 2 hours (hongguo-web-update.timer). On a newer release it
 # downloads the tarball, validates it, installs production deps in a staging
 # directory, swaps the code in, restarts the service, health-checks it, and
 # automatically rolls back from a backup if anything fails.
@@ -100,6 +100,22 @@ api_get() {
     -H 'User-Agent: hongguo-web-auto-update/1.0' "$1"
 }
 
+# dpkg --compare-versions is Debian-only; fall back to a numeric comparison so
+# the updater also works on RHEL/Alpine hosts.
+ver_gt() {
+  if command -v dpkg >/dev/null 2>&1; then
+    dpkg --compare-versions "$1" gt "$2" 2>/dev/null && return 0
+    return 1
+  fi
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+def p(s):
+    v = [int(x) for x in re.findall(r'\d+', s)[:3]]
+    return tuple((v + [0, 0, 0])[:3])
+sys.exit(0 if p(sys.argv[1]) > p(sys.argv[2]) else 1)
+PY
+}
+
 wait_health() {
   local i
   for ((i = 1; i <= HEALTH_RETRIES; i++)); do
@@ -144,7 +160,7 @@ mkdir -p "$STATE_DIR" "$BACKUP_DIR"
 
 # --- bootstrap state from the installed package.json (first run) ---
 if [ ! -f "$STATE_FILE" ]; then
-  CUR_VER=$(python3 -c 'import json; print(json.load(open("/opt/hongguo-web/server/package.json", encoding="utf-8"))["version"])')
+  CUR_VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$APP_DIR/server/package.json")
   state_set version="$CUR_VER" tag="" commit="" track="$TRACK" \
             installed_at="$(date -Iseconds)" last_result="initialized"
   log "state bootstrap: version=$CUR_VER"
@@ -198,8 +214,8 @@ esac
 # --- decide whether to update ---
 NEED=0
 if [ "$TRACK" = "release" ]; then
-  if ! dpkg --compare-versions "$LATEST_VER" gt "$CUR_VER" 2>/dev/null; then
-    if dpkg --compare-versions "$LATEST_VER" lt "$CUR_VER" 2>/dev/null; then
+  if ! ver_gt "$LATEST_VER" "$CUR_VER"; then
+    if ver_gt "$CUR_VER" "$LATEST_VER"; then
       log "upstream $TAG ($LATEST_VER) is older than installed $CUR_VER, no downgrade"
       state_set last_result="upstream-older"
       exit 0
@@ -283,7 +299,11 @@ fi
 
 # --- backup live code (includes node_modules, excludes data/) ---
 BACKUP="$BACKUP_DIR/${CUR_VER}-$(date +%Y%m%d-%H%M%S).tar.gz"
-tar czf "$BACKUP" -C "$APP_DIR" server web sources README.md LICENSE compose.yaml Dockerfile
+BAK_ITEMS=(server web sources)
+for f in README.md LICENSE compose.yaml Dockerfile; do
+  [ -f "$APP_DIR/$f" ] && BAK_ITEMS+=("$f")
+done
+tar czf "$BACKUP" -C "$APP_DIR" "${BAK_ITEMS[@]}"
 log "backup created: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
 
 # --- swap, restart, verify; rollback on any failure ---
