@@ -5,6 +5,11 @@
 # self-contained: the updater must keep working after the application directory
 # is replaced. Configuration lives in /etc/hongguo-sunnysky-update.conf.
 #
+# The fork's player settings (default quality / playback speed) live in three
+# web/ files that the upstream release bundle does NOT contain. The shared guard
+# library (installed to /usr/local/lib/hongguo-fork-guard.sh) injects them into
+# every new version directory; the updater refuses to run without it.
+#
 #   --check-only   report a newer release without changing anything
 #   --force        reinstall the current latest release (drill / repair)
 #   -h, --help     usage
@@ -24,6 +29,7 @@ HEALTH_RETRIES=20
 LOG_FILE=/var/log/hongguo-web-sunnysky-update.log
 LOCK_FILE=/run/hongguo-web-sunnysky-update.lock
 CONF=/etc/hongguo-sunnysky-update.conf
+GUARD_LIB=/usr/local/lib/hongguo-fork-guard.sh
 
 if [ -f "$CONF" ]; then
   # shellcheck disable=SC1090
@@ -87,6 +93,19 @@ def p(s):
 sys.exit(0 if p(sys.argv[1]) > p(sys.argv[2]) else 1)
 PY
 }
+
+# --- fork player settings guard -------------------------------------------
+# 上游发行包不含 fork 的播放器设置。保护库负责在切换前把补丁注入新版本目录，
+# 并在切换后校验。库缺失时拒绝更新——宁可不更新，也绝不丢设置功能。
+if [ ! -r "$GUARD_LIB" ]; then
+  log "ERROR: 缺少 $GUARD_LIB（播放器设置保护库），拒绝更新以保护设置功能"
+  state_set last_result=fork-guard-missing last_check="$(date -Iseconds)"
+  log '请重新运行 deploy/install-sunnysky-web.sh 补齐保护库'
+  exit 1
+fi
+# shellcheck disable=SC1090
+. "$GUARD_LIB"
+log "fork guard: $(hg_fork_guard_info)"
 
 TMP=''
 cleanup() { [ -n "$TMP" ] && [ -d "$TMP" ] && rm -rf "$TMP"; }
@@ -186,6 +205,12 @@ if [ ! -d "$TARGET" ] || [ "$FORCE" -eq 1 ]; then
   mkdir -p "$TARGET"
   cp -a "$TMP/src/." "$TARGET/"
 fi
+# 上游发行包里的 web/ 是原版：注入 fork 播放器设置后才允许切换入口。
+# strict 模式下注入失败会中止，线上代码完全不动。
+if ! hg_fork_guard_apply "$TARGET" "$BASE_DIR/current"; then
+  state_set last_result=fork-guard-failed
+  die '播放器设置补丁注入失败，线上未改动'
+fi
 PERSIST="$DATA_DIR/userdata"
 mkdir -p "$PERSIST/download" "$PERSIST/stream-cache" "$PERSIST/config"
 [ -f "$PERSIST/config/apikeys.json" ] || : > "$PERSIST/config/apikeys.json"
@@ -227,9 +252,16 @@ if ! { systemctl stop "$SERVICE" && switch_link "$TARGET" && systemctl start "$S
   rollback
   exit 1
 fi
+# 切换后立刻确认播放器设置仍在；丢失则立即回滚，不等待健康重试
+if ! hg_fork_guard_verify "$BASE_DIR/current"; then
+  log 'ERROR: 切换后播放器设置标记丢失，立即回滚'
+  rollback
+  exit 1
+fi
 
 state_set version="$NEW_VER" tag="$TAG" asset="$ASSET" previous_tag="$CUR_TAG" \
-          last_update="$(date -Iseconds)" last_result=updated last_upstream="$TAG"
+          last_update="$(date -Iseconds)" last_result=updated last_upstream="$TAG" \
+          fork_ref="$FORK_REF" fork_guard=ok
 log "update OK: $TAG"
 
 # Keep the three most recent *versioned* directories; user data is untouched.

@@ -5,6 +5,8 @@
 #
 # Picks the platform bundle from uname/glibc, deploys it as a systemd service,
 # applies a memory profile sized to the host, and installs a 2-hour updater.
+# The fork's player settings (default quality / playback speed) are injected
+# into every version directory and verified before the entry symlink is moved.
 #
 # Options:
 #   --port N          listen port (default 8000)
@@ -23,7 +25,10 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SELF_DIR/lib/common.sh"
 
 BASE=/opt/hongguo-web-sunnysky
-DATA=/var/lib/hongguo-web-sunnysky
+DATA_DIR=/var/lib/hongguo-web-sunnysky
+DATA=$DATA_DIR
+# shellcheck disable=SC1091
+. "$SELF_DIR/lib/fork-guard.sh"
 BIN=/usr/local/sbin
 REPO=sunnysky123/hongguo-web
 USER_NAME=hongguo-sk
@@ -99,6 +104,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   主机       : $HG_OS_ID $HG_OS_VER / $HG_ARCH / ${HG_BITS}bit / glibc $HG_GLIBC
   内存档位   : $HG_PROFILE -> MemoryHigh=$HG_APP_HIGH MemoryMax=$HG_APP_MAX
   发行包     : $REPO / ${WANT_VER:-latest} / $ASSET_SUFFIX
+  播放器设置 : 保护 web/ 三文件，补丁源 $FORK_REPO@$FORK_REF（更新不覆盖）
   端口/监听  : $PORT / $BIND
   自动更新   : $( [ "$WITH_TIMER" -eq 1 ] && echo '每 2 小时（滚动）' || echo '不启用' )
   执行方式   : ${QEMU_PREFIX:-原生}
@@ -136,15 +142,20 @@ NODE_BIN="$WORK/src/node/bin/node"
 [ -x "$NODE_BIN" ] || hdie '发行包缺少可执行的 node 运行时'
 
 # --- install versioned tree ------------------------------------------------
-mkdir -p "$BASE/versions" "$DATA/userdata"
+mkdir -p "$BASE/versions" "$DATA/userdata" "$FORK_PATCH_DIR/web"
 TARGET="$BASE/versions/$TAG"
 if [ -d "$TARGET" ] && [ "$FORCE" -eq 0 ]; then
-  hlog "已存在 $TARGET，仅重新配置服务与更新器"
+  hlog "已存在 $TARGET，复用并重新注入播放器设置补丁"
 else
   rm -rf "$TARGET"
   mkdir -p "$TARGET"
   cp -a "$WORK/src/." "$TARGET/"
-  hlog "已部署 $TARGET"
+  hlog "已部署 $TARGET（上游发行包）"
+fi
+# 上游发行包的 web/ 是原版，不含 fork 的播放器设置。必须在切换入口软链
+# 之前把补丁注入新版本目录；失败即中止，线上服务完全不受影响。
+if ! hg_fork_guard_apply "$TARGET" "$BASE/current"; then
+  hdie '播放器设置补丁注入失败；为保护设置功能已中止安装（线上入口未切换）'
 fi
 PERSIST="$DATA/userdata"
 mkdir -p "$PERSIST/download" "$PERSIST/stream-cache" "$PERSIST/config"
@@ -225,6 +236,9 @@ hsysctl_oom
 
 # --- updater + 2-hour timer ------------------------------------------------
 install -m 0755 "$SELF_DIR/sunnysky-web-update.sh" "$BIN/hongguo-sunnysky-update.sh"
+# 更新器运行时依赖同一份保护库；放在版本目录之外，更新时不会被清理。
+mkdir -p /usr/local/lib
+install -m 0644 "$SELF_DIR/lib/fork-guard.sh" /usr/local/lib/hongguo-fork-guard.sh
 CONF=/etc/hongguo-sunnysky-update.conf
 if [ ! -f "$CONF" ]; then
   cat > "$CONF" <<EOF
@@ -236,6 +250,13 @@ ASSET_SUFFIX=$ASSET_SUFFIX
 REPO=$REPO
 KEEP=3
 CURL_MAX_TIME=1200
+# fork 播放器设置保护（见 deploy/lib/fork-guard.sh）
+FORK_REPO=Bet5521/hongguo-web
+FORK_REF=v1.4.7
+FORK_PATCH_DIR=$DATA/fork-patch
+FORK_PATCH_OFFLINE=0
+FORK_PATCH_STRICT=1
+FORK_PATCH_REFRESH=0
 EOF
   chmod 0644 "$CONF"
 else
@@ -254,17 +275,29 @@ else
   systemctl disable --now "$UPDATER_NAME.timer" >/dev/null 2>&1 || true
 fi
 
+rollback_entry() {
+  hlog '回滚入口软链'
+  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+  [ -n "$OLD" ] && [ -d "$OLD" ] && switch_link "$OLD" || true
+  systemctl start "$SERVICE" >/dev/null 2>&1 || true
+}
+
 if ! hhealthy "http://127.0.0.1:$PORT/health" 30; then
   hlog '健康检查失败，回滚入口'
-  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
-  [ -n "$OLD" ] && [ -d "$OLD" ] && switch_link "$OLD"
-  systemctl start "$SERVICE" >/dev/null 2>&1 || true
+  rollback_entry
   hdie "服务未通过 /health，排查: journalctl -u $SERVICE -n 50"
+fi
+# 切换后再校验一次：确保线上入口里的播放器设置确实还在
+if ! hg_fork_guard_verify "$BASE/current"; then
+  hlog '播放器设置校验失败，回滚入口'
+  rollback_entry
+  hdie '线上版本缺少播放器设置（web/ 三文件），已回滚；请检查 fork 补丁缓存'
 fi
 
 hsummary \
   "上游      : $REPO $TAG" \
   "安装目录  : $BASE/current -> $TARGET" \
+  "播放器设置: 已保护（web 三文件来自 $FORK_REPO@$FORK_REF，更新不覆盖）" \
   "用户数据  : $PERSIST（更新不会覆盖）" \
   "服务      : $SERVICE ($(systemctl is-active "$SERVICE"))" \
   "内存限制  : $HG_APP_HIGH / $HG_APP_MAX，node heap ${HG_NODE_HEAP_MB}M" \

@@ -121,11 +121,61 @@ journalctl -u shortdramacat-update --since today
 
 更新器均为「先校验、后切换、失败回滚」：
 
-- sunnysky：GitHub release 资产 → 校验包内 `web/index.html`、`server/src/main.js`、内置 node → 上游 `--selftest` → 切换固定软链 → `/health` + 首页 → 失败回滚，保留最近 3 个版本；
+- sunnysky：GitHub release 资产 → 校验包内 `web/index.html`、`server/src/main.js`、内置 node → 上游 `--selftest` → **注入 fork 播放器设置补丁** → 切换固定软链 → `/health` + 首页 + **设置标记校验** → 失败回滚，保留最近 3 个版本；
 - kid-web：源码包结构 → `node --check` → staging `npm install --omit=dev` → 136 断言离线自测 → 备份并切换 → `/health` + 首页 → 失败回滚，`data/` 永不覆盖；
 - shortdramabox：Gitee release 附件 → ELF64/machine 校验 → 切换固定入口软链 → 重启 → `/api/ping` + 首页 → 失败回滚，保留最近 3 个二进制。
 
 用户数据（账号、历史、密钥、缓存、下载剧集）都放在版本目录之外，更新不会覆盖；sunnysky 的 `apikeys.json`、`download/`、`stream-cache/` 在 `/var/lib/hongguo-web-sunnysky/userdata/`。
+
+### 4.1 播放器全局设置保护（sunnysky-web，重要）
+
+[`Bet5521/hongguo-web`](https://github.com/Bet5521/hongguo-web) fork 在
+`web/index.html`、`web/styles.css`、`web/app.js` 里增加了**播放器全局设置**
+（默认清晰度、播放倍速，偏好存浏览器 `localStorage:hg_player_pref`）。
+上游 `sunnysky123/hongguo-web` 的发行包**不含这些改动**；而本模块的 sunnysky
+安装/更新每次都会创建全新版本目录并完整解压发行包，若不处理，设置功能会被
+直接覆盖丢失。
+
+`deploy/lib/fork-guard.sh` 提供统一保护，安装器与更新器都会调用：
+
+| 阶段 | 动作 |
+| --- | --- |
+| 切换入口**之前** | 把 fork 版三份前端文件注入新版本目录（上游业务代码、内置 Node 保持原样） |
+| 注入后 | 校验 8 个必需标记：`streamQualityParam` / `applyVideoPrefs` / `hg_player_pref` / `id="setQuality"` / `id="setSpeed"` / `id="settingsBtn"` / `.set-group {` / `.set-control {`；并禁止字幕代码残留 |
+| 切换入口**之后** | 再校验一次线上 `current` 目录，标记丢失立即回滚到旧版本 |
+| 任何一步失败 | 严格模式（默认）**中止切换**，线上代码保持不变 —— 宁可不更新，也不丢设置 |
+
+补丁来源优先级（一次拉取后即可完全离线更新）：
+
+1. `$FORK_PATCH_DIR`（默认 `/var/lib/hongguo-web-sunnysky/fork-patch/`，在版本目录之外，不会被清理）；
+2. 当前线上版本 `current/web/` 的三份文件（离线延续用户正在用的设置代码）；
+3. 联网拉取 `Bet5521/hongguo-web` 的 `v1.4.7` 源码 tarball，只提取三份前端文件写入缓存。
+
+配置项在 `/etc/hongguo-sunnysky-update.conf`（重新运行安装脚本即可补齐保护库）：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `FORK_REPO` | `Bet5521/hongguo-web` | 补丁源仓库 |
+| `FORK_REF` | `v1.4.7` | 补丁 tag / 分支；fork 更新设置功能后改这里并置 `FORK_PATCH_REFRESH=1` |
+| `FORK_PATCH_DIR` | `$DATA_DIR/fork-patch` | 持久补丁缓存 |
+| `FORK_PATCH_OFFLINE` | `0` | `1` = 只用缓存 / 线上版本，不联网 |
+| `FORK_PATCH_STRICT` | `1` | **保持 `1`**；设为 `0` 时补丁缺失会降级为上游原版（设置功能会丢） |
+| `FORK_PATCH_REFRESH` | `0` | `1` = 强制联网刷新缓存 |
+
+**已有部署升级**：重新跑一次 `sudo bash deploy/install.sh sunnysky-web`，
+会安装 `/usr/local/lib/hongguo-fork-guard.sh` 并给现有版本目录补注入补丁。
+更新器在保护库缺失时**拒绝执行**（日志 `fork-guard-missing`），避免悄悄覆盖设置。
+
+排查：
+
+```bash
+cat /var/lib/hongguo-web-sunnysky/fork-patch/PATCH_INFO
+grep -c 'streamQualityParam' /opt/hongguo-web-sunnysky/current/web/app.js   # 应 > 0
+journalctl -u hongguo-web-sunnysky-update --since today | grep fork-guard
+```
+
+> 保护只覆盖三份前端文件；上游后续的前端改动需按 `hongguo-web` 仓库
+> README 10.8 的一键合并流程手动同步，后端 `server/` 仍自动跟随上游。
 
 ---
 
@@ -141,7 +191,8 @@ curl http://127.0.0.1:8000/health
 - 安装目录：`/opt/hongguo-web-sunnysky/versions/<tag>`，`current` 为固定入口软链；
 - 服务：`hongguo-web-sunnysky.service`，运行用户 `hongguo-sk`；
 - 配置：`/etc/hongguo-sunnysky.env`（`PORT` / `BIND_HOST` / `HG_OPEN_BROWSER=0` / `ADMIN_TOKEN` / 缓存上限）。已存在的 `ADMIN_TOKEN` 不会被覆盖；
-- 更新配置：`/etc/hongguo-sunnysky-update.conf`（`ASSET_SUFFIX`、端口、`KEEP`、下载超时）；
+- 更新配置：`/etc/hongguo-sunnysky-update.conf`（`ASSET_SUFFIX`、端口、`KEEP`、下载超时，以及 `FORK_*` 播放器设置保护项，见 4.1）；
+- 播放器设置补丁：`/usr/local/lib/hongguo-fork-guard.sh` 与 `/var/lib/hongguo-web-sunnysky/fork-patch/`，更新时不会被覆盖；
 - armv7l 必须显式加 `--allow-qemu`；该架构无原生发行包，默认拒绝安装以免误用 ARM64 二进制。
 
 手动检查/强制重装：
@@ -221,6 +272,8 @@ bash deploy/install.sh shortdramabox --dry-run
 ```
 
 `--dry-run` 只打印架构探测、内存档位、产物选择和调度计划，不联网下载、不写 systemd。
+`tests/test-deploy.sh` 另含 12 项 **fork 播放器设置保护**断言（上游原版识别、离线延续、
+缓存复用、严格模式拒绝、字幕残留检测、安装器/更新器接线检查），全部离线运行。
 
 ---
 
